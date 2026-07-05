@@ -1,7 +1,3 @@
-// src/utils/crypto.js
-
-// ========== HELPER FUNCTIONS ==========
-
 function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
   let binary = "";
@@ -20,21 +16,43 @@ function base64ToArrayBuffer(base64) {
   return bytes.buffer;
 }
 
-// ========== KEY MANAGEMENT ==========
+// --- Padding functions for AES-KW ---
+function padToMultipleOf8(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const remainder = bytes.length % 8;
+  if (remainder === 0) return buffer;
+  const paddedLength = bytes.length + (8 - remainder);
+  const padded = new Uint8Array(paddedLength);
+  padded.set(bytes);
+  const paddingValue = 8 - remainder;
+  for (let i = bytes.length; i < paddedLength; i++) {
+    padded[i] = paddingValue;
+  }
+  return padded.buffer;
+}
+
+function unpadData(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const paddingValue = bytes[bytes.length - 1];
+  if (paddingValue > 0 && paddingValue <= 8) {
+    return bytes.slice(0, bytes.length - paddingValue).buffer;
+  }
+  return buffer;
+}
+// --------------------------------
 
 export async function generateRSAKeyPair() {
   try {
-    const keyPair = await window.crypto.subtle.generateKey(
+    return await window.crypto.subtle.generateKey(
       {
         name: "RSA-OAEP",
-        modulusLength: 2048, // Using 2048 for better compatibility
+        modulusLength: 2048,
         publicExponent: new Uint8Array([1, 0, 1]),
         hash: "SHA-256",
       },
       true,
       ["encrypt", "decrypt"],
     );
-    return keyPair;
   } catch (error) {
     console.error("Key generation failed:", error);
     throw new Error("Failed to generate encryption keys");
@@ -42,27 +60,44 @@ export async function generateRSAKeyPair() {
 }
 
 export async function exportPublicKey(publicKey) {
-  const exported = await window.crypto.subtle.exportKey("jwk", publicKey);
-  return exported;
+  try {
+    const exported = await window.crypto.subtle.exportKey("spki", publicKey);
+    return arrayBufferToBase64(exported);
+  } catch (error) {
+    console.error("Export public key failed:", error);
+    throw new Error("Failed to export public key");
+  }
 }
 
-export async function importPublicKey(jwkPublicKey) {
-  return await window.crypto.subtle.importKey(
-    "jwk",
-    jwkPublicKey,
-    {
-      name: "RSA-OAEP",
-      hash: "SHA-256",
-    },
-    true,
-    ["encrypt"],
-  );
+export async function importPublicKey(base64Key) {
+  try {
+    const keyData = base64ToArrayBuffer(base64Key);
+    return await window.crypto.subtle.importKey(
+      "spki",
+      keyData,
+      {
+        name: "RSA-OAEP",
+        hash: "SHA-256",
+      },
+      true,
+      ["encrypt"],
+    );
+  } catch (error) {
+    console.error("Import public key failed:", error);
+    throw new Error("Failed to import public key");
+  }
 }
 
-export async function importPrivateKey(jwkPrivateKey) {
+async function exportPrivateKeyToPKCS8(privateKey) {
+  const exported = await window.crypto.subtle.exportKey("pkcs8", privateKey);
+  return arrayBufferToBase64(exported);
+}
+
+async function importPrivateKeyFromPKCS8(base64Key) {
+  const keyData = base64ToArrayBuffer(base64Key);
   return await window.crypto.subtle.importKey(
-    "jwk",
-    jwkPrivateKey,
+    "pkcs8",
+    keyData,
     {
       name: "RSA-OAEP",
       hash: "SHA-256",
@@ -72,105 +107,103 @@ export async function importPrivateKey(jwkPrivateKey) {
   );
 }
 
-export async function encryptPrivateKeyWithPassword(privateKeyJwk, password) {
-  const salt = window.crypto.getRandomValues(new Uint8Array(16));
-
-  const baseKey = await window.crypto.subtle.importKey(
+async function deriveWrappingKey(password, salt) {
+  const encoder = new TextEncoder();
+  const keyMaterial = await window.crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(password),
+    encoder.encode(password),
     "PBKDF2",
     false,
     ["deriveKey"],
   );
-
-  const derivedKey = await window.crypto.subtle.deriveKey(
+  return await window.crypto.subtle.deriveKey(
     {
       name: "PBKDF2",
       salt: salt,
       iterations: 100000,
       hash: "SHA-256",
     },
-    baseKey,
+    keyMaterial,
     {
-      name: "AES-GCM",
+      name: "AES-KW",
       length: 256,
     },
     true,
-    ["encrypt", "decrypt"],
+    ["wrapKey", "unwrapKey"],
   );
+}
 
-  const iv = window.crypto.getRandomValues(new Uint8Array(12));
-  const privateKeyString = JSON.stringify(privateKeyJwk);
-  const encrypted = await window.crypto.subtle.encrypt(
-    {
-      name: "AES-GCM",
-      iv: iv,
-    },
-    derivedKey,
-    new TextEncoder().encode(privateKeyString),
-  );
-
-  return {
-    salt: arrayBufferToBase64(salt),
-    iv: arrayBufferToBase64(iv),
-    encryptedKey: arrayBufferToBase64(encrypted),
-  };
+export async function encryptPrivateKeyWithPassword(privateKey, password) {
+  try {
+    const salt = window.crypto.getRandomValues(new Uint8Array(16));
+    const saltBase64 = arrayBufferToBase64(salt);
+    const wrappingKey = await deriveWrappingKey(password, salt);
+    const privateKeyBase64 = await exportPrivateKeyToPKCS8(privateKey);
+    const privateKeyData = base64ToArrayBuffer(privateKeyBase64);
+    // Pad the key data before wrapping
+    const paddedKeyData = padToMultipleOf8(privateKeyData);
+    const wrappedKey = await window.crypto.subtle.wrapKey(
+      "raw",
+      await window.crypto.subtle.importKey(
+        "raw",
+        paddedKeyData,
+        { name: "AES-KW" },
+        true,
+        ["wrapKey"],
+      ),
+      wrappingKey,
+      "AES-KW",
+    );
+    return {
+      salt: saltBase64,
+      wrappedKey: arrayBufferToBase64(wrappedKey),
+    };
+  } catch (error) {
+    console.error("Encrypt private key failed:", error);
+    throw new Error("Failed to encrypt private key: " + error.message);
+  }
 }
 
 export async function decryptPrivateKeyWithPassword(
   encryptedPackage,
   password,
 ) {
-  const { salt, iv, encryptedKey } = encryptedPackage;
-
-  const baseKey = await window.crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(password),
-    "PBKDF2",
-    false,
-    ["deriveKey"],
-  );
-
-  const derivedKey = await window.crypto.subtle.deriveKey(
-    {
-      name: "PBKDF2",
-      salt: base64ToArrayBuffer(salt),
-      iterations: 100000,
-      hash: "SHA-256",
-    },
-    baseKey,
-    {
-      name: "AES-GCM",
-      length: 256,
-    },
-    true,
-    ["decrypt"],
-  );
-
-  const decrypted = await window.crypto.subtle.decrypt(
-    {
-      name: "AES-GCM",
-      iv: base64ToArrayBuffer(iv),
-    },
-    derivedKey,
-    base64ToArrayBuffer(encryptedKey),
-  );
-
-  const privateKeyJwk = JSON.parse(new TextDecoder().decode(decrypted));
-  return await importPrivateKey(privateKeyJwk);
+  try {
+    const { salt, wrappedKey } = encryptedPackage;
+    const wrappingKey = await deriveWrappingKey(
+      password,
+      base64ToArrayBuffer(salt),
+    );
+    const unwrappedPaddedKey = await window.crypto.subtle.unwrapKey(
+      "raw",
+      base64ToArrayBuffer(wrappedKey),
+      wrappingKey,
+      "AES-KW",
+      { name: "AES-KW" },
+      true,
+      ["unwrapKey"],
+    );
+    const paddedKeyData = await window.crypto.subtle.exportKey(
+      "raw",
+      unwrappedPaddedKey,
+    );
+    // Remove the padding after unwrapping
+    const privateKeyData = unpadData(paddedKeyData);
+    const privateKeyBase64 = arrayBufferToBase64(privateKeyData);
+    return await importPrivateKeyFromPKCS8(privateKeyBase64);
+  } catch (error) {
+    console.error("Decrypt private key failed:", error);
+    throw new Error("Failed to decrypt private key: " + error.message);
+  }
 }
 
-// ========== ENCRYPTION/DECRYPTION ==========
-
-export async function encryptMessage(messageText, recipientPublicKeyJwk) {
+// --- Message encryption functions remain the same ---
+export async function encryptMessage(
+  messageText,
+  recipientPublicKey,
+  ownPublicKey,
+) {
   try {
-    console.log("🔐 Starting encryption...");
-
-    // Import recipient's public key
-    const publicKey = await importPublicKey(recipientPublicKeyJwk);
-    console.log("✅ Public key imported");
-
-    // Generate a random AES key
     const aesKey = await window.crypto.subtle.generateKey(
       {
         name: "AES-GCM",
@@ -179,67 +212,49 @@ export async function encryptMessage(messageText, recipientPublicKeyJwk) {
       true,
       ["encrypt", "decrypt"],
     );
-    console.log("✅ AES key generated");
-
-    // Encrypt the message with AES
     const iv = window.crypto.getRandomValues(new Uint8Array(12));
-    const encodedMessage = new TextEncoder().encode(messageText);
-    const encryptedMessage = await window.crypto.subtle.encrypt(
-      {
-        name: "AES-GCM",
-        iv: iv,
-      },
+    const encoder = new TextEncoder();
+    const ciphertext = await window.crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: iv },
       aesKey,
-      encodedMessage,
+      encoder.encode(messageText),
     );
-    console.log("✅ Message encrypted with AES");
-
-    // Export and encrypt the AES key with RSA
-    const exportedAesKey = await window.crypto.subtle.exportKey("raw", aesKey);
-    const encryptedAesKey = await window.crypto.subtle.encrypt(
-      {
-        name: "RSA-OAEP",
-      },
-      publicKey,
-      exportedAesKey,
+    const rawAesKey = await window.crypto.subtle.exportKey("raw", aesKey);
+    const encryptedKey = await window.crypto.subtle.encrypt(
+      { name: "RSA-OAEP" },
+      recipientPublicKey,
+      rawAesKey,
     );
-    console.log("✅ AES key encrypted with RSA");
-
-    const result = {
+    const encryptedKeyForSelf = await window.crypto.subtle.encrypt(
+      { name: "RSA-OAEP" },
+      ownPublicKey,
+      rawAesKey,
+    );
+    return {
+      ciphertext: arrayBufferToBase64(ciphertext),
       iv: arrayBufferToBase64(iv),
-      encryptedAesKey: arrayBufferToBase64(encryptedAesKey),
-      encryptedMessage: arrayBufferToBase64(encryptedMessage),
+      encryptedKey: arrayBufferToBase64(encryptedKey),
+      encryptedKeyForSelf: arrayBufferToBase64(encryptedKeyForSelf),
     };
-
-    console.log("✅ Encryption complete");
-    return result;
   } catch (error) {
-    console.error("Encryption failed:", error);
-    throw new Error("Failed to encrypt message: " + error.message);
+    console.error("Message encryption failed:", error);
+    throw new Error("Failed to encrypt message");
   }
 }
 
-export async function decryptMessage(encryptedPackage, privateKey) {
+export async function decryptMessage(payload, privateKey) {
   try {
-    console.log("🔓 Starting decryption...");
-
-    const { iv, encryptedAesKey, encryptedMessage } = encryptedPackage;
-
-    // Decrypt the AES key with RSA private key
-    const encryptedAesKeyBuffer = base64ToArrayBuffer(encryptedAesKey);
-    const decryptedAesKey = await window.crypto.subtle.decrypt(
-      {
-        name: "RSA-OAEP",
-      },
+    const { ciphertext, iv, encryptedKey, encryptedKeyForSelf } = payload;
+    const keyToUse = encryptedKeyForSelf || encryptedKey;
+    const encryptedKeyBuffer = base64ToArrayBuffer(keyToUse);
+    const aesKeyBuffer = await window.crypto.subtle.decrypt(
+      { name: "RSA-OAEP" },
       privateKey,
-      encryptedAesKeyBuffer,
+      encryptedKeyBuffer,
     );
-    console.log("✅ AES key decrypted with RSA");
-
-    // Import the AES key
     const aesKey = await window.crypto.subtle.importKey(
       "raw",
-      decryptedAesKey,
+      aesKeyBuffer,
       {
         name: "AES-GCM",
         length: 256,
@@ -247,27 +262,17 @@ export async function decryptMessage(encryptedPackage, privateKey) {
       true,
       ["decrypt"],
     );
-    console.log("✅ AES key imported");
-
-    // Decrypt the message with AES
     const ivBuffer = base64ToArrayBuffer(iv);
-    const encryptedMessageBuffer = base64ToArrayBuffer(encryptedMessage);
-    const decryptedMessage = await window.crypto.subtle.decrypt(
-      {
-        name: "AES-GCM",
-        iv: ivBuffer,
-      },
+    const ciphertextBuffer = base64ToArrayBuffer(ciphertext);
+    const decrypted = await window.crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: ivBuffer },
       aesKey,
-      encryptedMessageBuffer,
+      ciphertextBuffer,
     );
-    console.log("✅ Message decrypted with AES");
-
-    const result = new TextDecoder().decode(decryptedMessage);
-    console.log("✅ Decryption complete");
-    return result;
+    return new TextDecoder().decode(decrypted);
   } catch (error) {
-    console.error("Decryption failed:", error);
-    throw new Error("Failed to decrypt message: ");
+    console.error("Message decryption failed:", error);
+    throw new Error("Failed to decrypt message");
   }
 }
 

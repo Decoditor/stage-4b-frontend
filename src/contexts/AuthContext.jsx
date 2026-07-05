@@ -1,6 +1,10 @@
 /* eslint-disable react-refresh/only-export-components */
 import { createContext, useState, useContext, useEffect } from "react";
-import { login as apiLogin, register as apiRegister } from "../services/api";
+import {
+  login as apiLogin,
+  register as apiRegister,
+  logout as apiLogout,
+} from "../services/api";
 import {
   generateRSAKeyPair,
   exportPublicKey,
@@ -8,7 +12,6 @@ import {
   decryptPrivateKeyWithPassword,
   getEncryptedPrivateKey,
   storeEncryptedPrivateKey,
-  //   importPrivateKey,
 } from "../utils/crypto";
 
 const AuthContext = createContext(undefined);
@@ -28,15 +31,17 @@ export const AuthProvider = ({ children }) => {
 
   useEffect(() => {
     const checkAuth = async () => {
-      const token = localStorage.getItem("whisperbox_token");
-      const storedUser = localStorage.getItem("whisperbox_user");
+      const accessToken = localStorage.getItem("access_token");
+      const refreshToken = localStorage.getItem("refresh_token");
+      const storedUser = localStorage.getItem("user");
 
-      if (token && storedUser) {
+      if (accessToken && refreshToken && storedUser) {
         const userData = JSON.parse(storedUser);
         setUser(userData);
 
         const encryptedKey = getEncryptedPrivateKey(userData.id);
         if (encryptedKey) {
+          // Private key needs to be decrypted with password on login
           setPrivateKey(null);
         }
       }
@@ -46,32 +51,49 @@ export const AuthProvider = ({ children }) => {
     checkAuth();
   }, []);
 
-  const register = async (username, password) => {
+  const register = async (username, password, displayName = username) => {
     try {
-      const keyPair = await generateRSAKeyPair();
-      const publicKeyJwk = await exportPublicKey(keyPair.publicKey);
-      const userId = `user_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+      console.log("Starting registration for:", username);
 
-      const response = await apiRegister({
-        id: userId,
-        username,
+      // Generate RSA key pair
+      const keyPair = await generateRSAKeyPair();
+      console.log("Key pair generated");
+
+      // Export public key as base64 (SPKI format)
+      const publicKeyBase64 = await exportPublicKey(keyPair.publicKey);
+      console.log("Public key exported");
+
+      // Encrypt private key with password (using AES-KW)
+      // This function generates its own salt internally
+      console.log("Encrypting private key...");
+      const encryptedPrivateKey = await encryptPrivateKeyWithPassword(
+        keyPair.privateKey,
         password,
-        publicKey: publicKeyJwk,
+      );
+      console.log("Private key encrypted");
+
+      // Register with the API
+      const response = await apiRegister({
+        username: username.toLowerCase(),
+        display_name: displayName,
+        password: password,
+        public_key: publicKeyBase64,
+        wrapped_private_key: encryptedPrivateKey.wrappedKey,
+        pbkdf2_salt: encryptedPrivateKey.salt, // Use the salt from encryption result
       });
 
-      const privateKeyJwk = await window.crypto.subtle.exportKey(
-        "jwk",
-        keyPair.privateKey,
-      );
-      const encryptedPrivateKey = await encryptPrivateKeyWithPassword(
-        privateKeyJwk,
-        password,
-      );
+      console.log("API registration response:", response);
 
-      storeEncryptedPrivateKey(userId, encryptedPrivateKey);
+      // Store tokens and user info
+      localStorage.setItem("access_token", response.access_token);
+      localStorage.setItem("refresh_token", response.refresh_token);
+      localStorage.setItem("user", JSON.stringify(response.user));
 
-      localStorage.setItem("whisperbox_token", response.token);
-      localStorage.setItem("whisperbox_user", JSON.stringify(response.user));
+      // Store encrypted private key locally
+      storeEncryptedPrivateKey(response.user.id, {
+        salt: response.user.pbkdf2_salt,
+        wrappedKey: response.user.wrapped_private_key,
+      });
 
       setUser(response.user);
       setPrivateKey(keyPair.privateKey);
@@ -88,23 +110,38 @@ export const AuthProvider = ({ children }) => {
 
   const login = async (username, password) => {
     try {
-      const response = await apiLogin({ username, password });
+      console.log("Starting login for:", username);
+
+      // Login to get user info and wrapped private key
+      const response = await apiLogin({
+        username: username.toLowerCase(),
+        password,
+      });
       const userData = response.user;
 
-      const encryptedKey = getEncryptedPrivateKey(userData.id);
-      if (!encryptedKey) {
-        throw new Error(
-          "No encrypted key found. Did you register on this device?",
-        );
-      }
+      console.log("Login successful, user data received");
 
+      // Get encrypted private key from server response
+      const encryptedKey = {
+        salt: userData.pbkdf2_salt,
+        wrappedKey: userData.wrapped_private_key,
+      };
+
+      // Decrypt private key with password
+      console.log("Decrypting private key...");
       const decryptedPrivateKey = await decryptPrivateKeyWithPassword(
         encryptedKey,
         password,
       );
+      console.log("Private key decrypted");
 
-      localStorage.setItem("whisperbox_token", response.token);
-      localStorage.setItem("whisperbox_user", JSON.stringify(userData));
+      // Store tokens and user info
+      localStorage.setItem("access_token", response.access_token);
+      localStorage.setItem("refresh_token", response.refresh_token);
+      localStorage.setItem("user", JSON.stringify(userData));
+
+      // Store encrypted private key locally
+      storeEncryptedPrivateKey(userData.id, encryptedKey);
 
       setUser(userData);
       setPrivateKey(decryptedPrivateKey);
@@ -119,9 +156,25 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const logout = () => {
-    localStorage.removeItem("whisperbox_token");
-    localStorage.removeItem("whisperbox_user");
+  const logout = async () => {
+    const refreshToken = localStorage.getItem("refresh_token");
+    if (refreshToken) {
+      try {
+        await apiLogout(refreshToken);
+      } catch (error) {
+        console.error("Logout API error:", error);
+      }
+    }
+
+    localStorage.removeItem("access_token");
+    localStorage.removeItem("refresh_token");
+    localStorage.removeItem("user");
+
+    // Clear encrypted private key
+    if (user) {
+      localStorage.removeItem(`whisperbox_${user.id}_private_key`);
+    }
+
     setUser(null);
     setPrivateKey(null);
   };
